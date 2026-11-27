@@ -39,8 +39,8 @@ Use `--all` to extract the remaining package entries, and add
 ## DLL generation
 
 When `--dll` is omitted, the tool finds `GameAssembly.dll` and
-`global-metadata.dat` relative to `meta.pkg`, then uses the embedded
-Il2CppInspectorRedux Legacy CLI to generate a temporary `Panda.Table.dll`.
+`global-metadata.dat` relative to `meta.pkg`, then generates a temporary
+`Panda.Table.dll` in-process with [hao-il2cpp](https://crates.io/crates/hao-il2cpp).
 
 ```text
 <game>/GameAssembly.dll
@@ -48,15 +48,8 @@ Il2CppInspectorRedux Legacy CLI to generate a temporary `Panda.Table.dll`.
 <game>/*_Data/StreamingAssets/container/meta.pkg
 ```
 
-Automatic generation supports:
-
-- Windows x64
-- Linux x64 and ARM64
-- macOS x64 and ARM64
-
-The bundled CLI requires the .NET 10 Runtime. To skip automatic
-generation, pass an existing dummy DLL directory with `--dll`. The game
-installation is not modified.
+Automatic generation accepts IL2CPP metadata versions 29, 31, and 39.
+For other metadata versions, pass an existing dummy DLL directory with `--dll`.
 
 To keep the generated DLL, write it to a directory with the `il2cpp`
 subcommand:
@@ -70,9 +63,3 @@ bpsr-tool il2cpp --pkg <meta.pkg> --output <DummyDll>
 This is a GPL-3.0 Rust rewrite of
 [PotRooms/StarResonanceTool](https://github.com/PotRooms/StarResonanceTool).
 Real game files are not included.
-
-The embedded
-[Il2CppInspectorRedux 2026.2](https://github.com/LukeFZ/Il2CppInspectorRedux)
-is distributed under the AGPL-3.0 License. See
-`asset/Il2CppInspectorRedux-NOTICE` and
-`asset/Il2CppInspectorRedux-LICENSE`.

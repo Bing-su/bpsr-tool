@@ -59,7 +59,7 @@ struct Args {
 enum Command {
     /// Extract localized ZTables and package entries from meta.pkg.
     Extract(ExtractArgs),
-    /// Generate Panda.Table.dll with the embedded Il2CppInspectorRedux.
+    /// Generate Panda.Table.dll from the game's IL2CPP files.
     Il2cpp(Il2cppArgs),
 }
 
