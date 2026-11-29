@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, fmt::Write as _, fs};
+use std::{collections::BTreeSet, fs};
 
 use anyhow::{Context, Result, bail};
 use camino::{Utf8Component, Utf8Path};
@@ -66,9 +66,9 @@ fn is_safe_component(value: &str) -> bool {
 
 fn format_file(file: &FileDescriptorProto) -> String {
     let mut out = String::new();
-    writeln!(out, "syntax = {:?};\n", file.syntax()).unwrap();
+    line(&mut out, 0, &format!("syntax = {:?};\n", file.syntax()));
     if !file.package().is_empty() {
-        writeln!(out, "package {};\n", file.package()).unwrap();
+        line(&mut out, 0, &format!("package {};\n", file.package()));
     }
     for (index, dependency) in file.dependency.iter().enumerate() {
         let modifier = if file.public_dependency.contains(&(index as i32)) {
@@ -78,7 +78,7 @@ fn format_file(file: &FileDescriptorProto) -> String {
         } else {
             ""
         };
-        writeln!(out, "import {modifier}{dependency:?};").unwrap();
+        line(&mut out, 0, &format!("import {modifier}{dependency:?};"));
     }
     if !file.dependency.is_empty() {
         out.push('\n');
@@ -118,12 +118,11 @@ fn format_message(
     for nested in &item.enum_type {
         format_enum(out, nested, indent + 1);
     }
-    for nested in item.nested_type.iter().filter(|nested| {
-        !nested
-            .options
-            .as_ref()
-            .is_some_and(|options| options.map_entry())
-    }) {
+    for nested in item
+        .nested_type
+        .iter()
+        .filter(|nested| !is_map_entry(nested))
+    {
         format_message(out, file, nested, indent + 1);
     }
     format_extensions(out, file, &item.extension, indent + 1);
@@ -175,33 +174,44 @@ fn format_field(
     } else {
         ""
     };
-    let mut ty = field
-        .type_name
-        .as_deref()
-        .filter(|v| !v.is_empty())
-        .map(|v| v.trim_start_matches('.').to_owned())
-        .unwrap_or_else(|| scalar(field.r#type()).to_owned());
-    if field.label() == Label::Repeated
-        && field.r#type() == Type::Message
-        && let Some(entry) = find_message(file, field.type_name()).filter(|entry| {
-            entry
-                .options
-                .as_ref()
-                .is_some_and(|options| options.map_entry())
-        })
-        && let (Some(key), Some(value)) = (
-            entry.field.iter().find(|field| field.name() == "key"),
-            entry.field.iter().find(|field| field.name() == "value"),
-        )
-    {
-        let value_type = value
-            .type_name
-            .as_deref()
-            .filter(|name| !name.is_empty())
-            .map(|name| name.trim_start_matches('.').to_owned())
-            .unwrap_or_else(|| scalar(value.r#type()).to_owned());
-        ty = format!("map<{}, {value_type}>", scalar(key.r#type()));
+    let ty = map_type(file, field).unwrap_or_else(|| field_type(field).to_owned());
+    let options = format_field_options(field);
+    let label = if ty.starts_with("map<") { "" } else { label };
+    format!(
+        "{label}{ty} {} = {}{options};",
+        field.name(),
+        field.number()
+    )
+}
+
+fn field_type(field: &FieldDescriptorProto) -> &str {
+    match field.type_name() {
+        "" => scalar(field.r#type()),
+        name => name.trim_start_matches('.'),
     }
+}
+
+fn is_map_entry(item: &DescriptorProto) -> bool {
+    item.options
+        .as_ref()
+        .is_some_and(|options| options.map_entry())
+}
+
+fn map_type(file: &FileDescriptorProto, field: &FieldDescriptorProto) -> Option<String> {
+    if field.label() != Label::Repeated || field.r#type() != Type::Message {
+        return None;
+    }
+    let entry = find_message(file, field.type_name()).filter(|entry| is_map_entry(entry))?;
+    let key = entry.field.iter().find(|field| field.name() == "key")?;
+    let value = entry.field.iter().find(|field| field.name() == "value")?;
+    Some(format!(
+        "map<{}, {}>",
+        scalar(key.r#type()),
+        field_type(value)
+    ))
+}
+
+fn format_field_options(field: &FieldDescriptorProto) -> String {
     let mut options = Vec::new();
     if let Some(name) = &field.json_name {
         options.push(format!("json_name = {name:?}"));
@@ -220,17 +230,11 @@ fn format_field(
             options.push(format!("weak = {}", field_options.weak()));
         }
     }
-    let options = if options.is_empty() {
+    if options.is_empty() {
         String::new()
     } else {
         format!(" [{}]", options.join(", "))
-    };
-    let label = if ty.starts_with("map<") { "" } else { label };
-    format!(
-        "{label}{ty} {} = {}{options};",
-        field.name(),
-        field.number()
-    )
+    }
 }
 
 fn find_message<'a>(file: &'a FileDescriptorProto, type_name: &str) -> Option<&'a DescriptorProto> {
@@ -288,7 +292,7 @@ fn scalar(ty: Type) -> &'static str {
 }
 
 fn format_service(out: &mut String, service: &ServiceDescriptorProto) {
-    writeln!(out, "service {} {{", service.name()).unwrap();
+    line(out, 0, &format!("service {} {{", service.name()));
     for method in &service.method {
         let client = if method.client_streaming() {
             "stream "
@@ -300,31 +304,46 @@ fn format_service(out: &mut String, service: &ServiceDescriptorProto) {
         } else {
             ""
         };
-        writeln!(
+        line(
             out,
-            "  rpc {} ({client}{}) returns ({server}{});",
-            method.name(),
-            method.input_type(),
-            method.output_type()
-        )
-        .unwrap();
+            1,
+            &format!(
+                "rpc {} ({client}{}) returns ({server}{});",
+                method.name(),
+                method.input_type(),
+                method.output_type()
+            ),
+        );
     }
     out.push_str("}\n\n");
 }
 
 fn line(out: &mut String, indent: usize, text: &str) {
-    writeln!(out, "{}{text}", "  ".repeat(indent)).unwrap();
+    for _ in 0..indent {
+        out.push_str("  ");
+    }
+    out.push_str(text);
+    out.push('\n');
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use prost_types::MethodDescriptorProto;
+    use rstest::rstest;
 
-    #[test]
-    fn formats_descriptor() {
+    #[rstest]
+    #[case::proto2("proto2", "optional ")]
+    #[case::proto3("proto3", "")]
+    fn dumps_descriptors_to_package_paths(#[case] syntax: &str, #[case] label: &str) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(temp.path()).unwrap();
         let file = FileDescriptorProto {
             name: Some("sample.proto".into()),
-            syntax: Some("proto3".into()),
+            package: Some("sample.v1".into()),
+            syntax: Some(syntax.into()),
+            dependency: vec!["google/protobuf/empty.proto".into()],
+            public_dependency: vec![0],
             message_type: vec![DescriptorProto {
                 name: Some("Ping".into()),
                 field: vec![FieldDescriptorProto {
@@ -335,12 +354,36 @@ mod tests {
                 }],
                 ..Default::default()
             }],
+            service: vec![ServiceDescriptorProto {
+                name: Some("Example".into()),
+                method: vec![MethodDescriptorProto {
+                    name: Some("Watch".into()),
+                    input_type: Some(".sample.v1.Ping".into()),
+                    output_type: Some(".google.protobuf.Empty".into()),
+                    server_streaming: Some(true),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
             ..Default::default()
         };
-        let text = format_file(&file);
-        assert!(text.contains("message Ping"));
-        assert!(text.contains("int32 id = 1;"));
-        assert!(!text.contains("optional int32"));
+        dump(
+            &FileDescriptorSet { file: vec![file] }.encode_to_vec(),
+            root,
+        )
+        .unwrap();
+
+        let text = fs::read_to_string(root.join("sample/v1/sample.proto")).unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "syntax = \"{syntax}\";\n\n\
+                 package sample.v1;\n\n\
+                 import public \"google/protobuf/empty.proto\";\n\n\
+                 message Ping {{\n  {label}int32 id = 1;\n}}\n\n\
+                 service Example {{\n  rpc Watch (.sample.v1.Ping) returns (stream .google.protobuf.Empty);\n}}\n\n"
+            )
+        );
     }
 
     #[test]
@@ -385,13 +428,63 @@ mod tests {
             ..Default::default()
         };
         let text = format_file(&file);
-        assert!(text.contains("map<string, int32> labels = 1;"));
-        assert!(!text.contains("message LabelsEntry"));
+        assert_eq!(
+            text,
+            "syntax = \"proto3\";\n\nmessage Data {\n  map<string, int32> labels = 1;\n}\n\n"
+        );
+    }
+
+    #[rstest]
+    #[case::parent(Some("../bad.proto"), "", "unsafe proto file name")]
+    #[case::absolute(None, "", "unsafe proto file name")]
+    #[case::package_slash(Some("sample.proto"), "sample/bad", "unsafe protobuf package")]
+    #[case::package_backslash(Some("sample.proto"), "sample\\bad", "unsafe protobuf package")]
+    fn rejects_unsafe_output_paths(
+        #[case] file_name: Option<&str>,
+        #[case] package: &str,
+        #[case] expected: &str,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(temp.path()).unwrap();
+        let absolute = root.join("bad.proto");
+        let file = FileDescriptorProto {
+            name: Some(file_name.unwrap_or(absolute.as_str()).into()),
+            package: Some(package.into()),
+            ..Default::default()
+        };
+
+        let error = dump(
+            &FileDescriptorSet { file: vec![file] }.encode_to_vec(),
+            &root.join("output"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().starts_with(expected), "{error:#}");
+        assert_eq!(fs::read_dir(root).unwrap().count(), 0);
     }
 
     #[test]
-    fn rejects_unsafe_paths() {
-        assert!(safe_proto_path("../bad.proto").is_err());
-        assert!(!is_safe_component(".."));
+    fn rejects_missing_dependencies_before_writing_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(temp.path()).unwrap();
+        let set = FileDescriptorSet {
+            file: vec![
+                FileDescriptorProto {
+                    name: Some("first.proto".into()),
+                    ..Default::default()
+                },
+                FileDescriptorProto {
+                    name: Some("second.proto".into()),
+                    dependency: vec!["missing.proto".into()],
+                    ..Default::default()
+                },
+            ],
+        };
+
+        let error = dump(&set.encode_to_vec(), root).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "missing protobuf dependency missing.proto"
+        );
+        assert_eq!(fs::read_dir(root).unwrap().count(), 0);
     }
 }
