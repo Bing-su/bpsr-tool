@@ -1,8 +1,15 @@
-use std::{collections::BTreeSet, fs};
+use std::collections::BTreeSet;
 
 use anyhow::{Context, Result, bail};
 use camino::Utf8Path;
-use dotnetdll::prelude::*;
+use hao::{
+    Module,
+    dotnet::{
+        entries::{ResolutionScope, TypeDef, TypeDefOrRef, TypeRef},
+        md::streams::tables_stream::MethodFlags,
+        signature::TypeSig,
+    },
+};
 
 #[derive(Clone, Debug)]
 pub(crate) struct Table {
@@ -53,50 +60,63 @@ impl FieldKind {
 }
 
 pub(crate) fn read_tables(path: &Utf8Path) -> Result<Vec<Table>> {
-    let bytes = fs::read(path)?;
-    let options = ReadOptions::new().with_skip_method_bodies(true);
-    let resolution =
-        Resolution::parse(&bytes, options).context("invalid .NET metadata in Panda.Table.dll")?;
+    let module = Module::from_path_no_resolve(path)
+        .with_context(|| format!("invalid .NET metadata in {path}"))?;
+    let mut types = module.all_types();
+    // The first metadata row wins if multiple types map to the same table name.
+    types.sort_by_key(|ty| ty.rid());
 
-    let loader = resolution
-        .type_definitions
+    let loader = types
         .iter()
         .find(|ty| {
+            let ty = ty.get();
             ty.name == "<>c"
                 && ty
-                    .encloser
-                    .is_some_and(|parent| resolution[parent].name == "TableInitUtility")
+                    .declaring_type
+                    .upgrade()
+                    .is_some_and(|parent| parent.get().name == "TableInitUtility")
         })
-        .context("Panda.TableInitUtility/<>c not found")?;
+        .context("Panda.TableInitUtility/<>c not found")?
+        .get();
 
-    let mut returned = BTreeSet::new();
-    for method in &loader.methods {
-        if method.accessibility == MemberAccessibility::Access(Accessibility::Assembly) {
-            let name = method.signature.return_type.show(&resolution);
-            if name != "void" {
-                returned.insert(name);
+    // hao includes accessors in the type's method list.
+    let accessor_rows = accessor_method_rows(&loader);
+    let returned: BTreeSet<_> = loader
+        .methods
+        .iter()
+        .filter(|method| !accessor_rows.contains(&method.rid()))
+        .filter_map(|method| {
+            let method = method.get();
+            if method.flags & MethodFlags::MemberAccessMask != MethodFlags::Assem {
+                return None;
             }
-        }
-    }
+            match &method.signature.ret {
+                TypeSig::Class(TypeDefOrRef::TypeDef(ty)) => Some(ty.get().full_name()),
+                TypeSig::Class(TypeDefOrRef::TypeRef(ty)) if is_local_type_ref(&ty.get()) => {
+                    Some(ty.get().full_name())
+                }
+                _ => None,
+            }
+        })
+        .collect();
 
     let mut tables = Vec::new();
-    for ty in &resolution.type_definitions {
-        let full_name = ty.nested_type_name(&resolution);
-        if !returned.contains(&full_name) && !returned.contains(ty.name.as_ref()) {
+    for ty in &types {
+        let ty = ty.get();
+        if !returned.contains(&ty.full_name()) && !returned.contains(&ty.name) {
             continue;
         }
         let name = table_name(&ty.name).to_owned();
         let fields = ty
             .properties
             .iter()
-            .filter(|property| {
-                property.getter.as_ref().is_some_and(|getter| {
-                    getter.accessibility == MemberAccessibility::Access(Accessibility::Public)
+            .filter_map(|property| {
+                let property = property.get();
+                let getter = property.getter.as_ref()?.get();
+                getter.is_public().then(|| Field {
+                    name: property.name.clone(),
+                    kind: classify(&property.signature.ty),
                 })
-            })
-            .map(|property| Field {
-                name: property.name.to_string(),
-                kind: classify(&property.property_type.show(&resolution)),
             })
             .collect();
         tables.push(Table { name, fields });
@@ -109,6 +129,42 @@ pub(crate) fn read_tables(path: &Utf8Path) -> Result<Vec<Table>> {
     Ok(tables)
 }
 
+fn accessor_method_rows(ty: &TypeDef) -> BTreeSet<u32> {
+    let mut rows = BTreeSet::new();
+    for property in &ty.properties {
+        let property = property.get();
+        rows.extend(
+            property
+                .getter
+                .iter()
+                .chain(&property.setter)
+                .chain(&property.other_methods)
+                .map(|method| method.rid()),
+        );
+    }
+    for event in &ty.events {
+        let event = event.get();
+        rows.extend(
+            event
+                .add
+                .iter()
+                .chain(&event.remove)
+                .chain(&event.fire)
+                .chain(&event.other_methods)
+                .map(|method| method.rid()),
+        );
+    }
+    rows
+}
+
+fn is_local_type_ref(ty: &TypeRef) -> bool {
+    match &ty.scope {
+        Some(ResolutionScope::Module(_)) => true,
+        Some(ResolutionScope::TypeRef(parent)) => is_local_type_ref(&parent.get()),
+        _ => false,
+    }
+}
+
 fn table_name(name: &str) -> &str {
     // Generated table row types use either the Base or Data suffix.
     name.strip_suffix("Base")
@@ -116,15 +172,16 @@ fn table_name(name: &str) -> &str {
         .unwrap_or(name)
 }
 
-fn classify(name: &str) -> FieldKind {
-    let name = name
-        .trim_start_matches("ref ")
-        .trim_start_matches("valuetype ");
-    // dotnetdll qualifies external value types as [Assembly]Namespace.Type.
-    let name = name
-        .strip_prefix('[')
-        .and_then(|name| name.split_once(']'))
-        .map_or(name, |(_, name)| name);
+fn classify(ty: &TypeSig) -> FieldKind {
+    match ty {
+        TypeSig::Primitive(ty) => classify_name(ty.keyword()),
+        TypeSig::Class(ty) | TypeSig::ValueType(ty) => classify_name(&ty.full_name()),
+        TypeSig::ByRef(ty) => classify(ty),
+        _ => FieldKind::Other,
+    }
+}
+
+fn classify_name(name: &str) -> FieldKind {
     match name {
         "System.Int32" | "int" => FieldKind::I32,
         "System.Int64" | "long" => FieldKind::I64,
@@ -153,19 +210,118 @@ fn classify(name: &str) -> FieldKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hao::dotnet::{
+        entries::{Entry, Field as ManagedField, Method, Property},
+        md::streams::tables_stream::{FieldFlags, TypeAttributes},
+        module::{ModuleKind, TargetRuntime},
+        signature::{FieldSig, MethodSig, PropertySig},
+    };
     use rstest::rstest;
 
-    #[rstest]
-    #[case("System.Int32", FieldKind::I32)]
-    #[case(
-        "valuetype [UnityEngine.CoreModule]UnityEngine.Vector3",
-        FieldKind::Vector3
-    )]
-    fn maps_known_types(#[case] name: &str, #[case] expected: FieldKind) {
-        assert_eq!(
-            std::mem::discriminant(&classify(name)),
-            std::mem::discriminant(&expected)
+    #[test]
+    fn maps_int32_signature() {
+        assert!(matches!(classify(&TypeSig::INT32), FieldKind::I32));
+    }
+
+    #[test]
+    fn maps_external_vector3_signature() {
+        let mut module = Module::new("Test", ModuleKind::Dll, TargetRuntime::NetFramework);
+        let vector3 = module.corlib_type("UnityEngine.Vector3").unwrap();
+        let signature = TypeSig::ByRef(Box::new(TypeSig::ValueType(vector3)));
+        assert!(matches!(classify(&signature), FieldKind::Vector3));
+    }
+
+    #[test]
+    fn reads_loader_tables_in_property_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = Utf8Path::from_path(temp.path())
+            .unwrap()
+            .join("Panda.Table.dll");
+        let mut module = Module::new("Panda.Table", ModuleKind::Dll, TargetRuntime::NetFramework);
+        let utility = module
+            .add_static_class("Panda", "TableInitUtility")
+            .unwrap();
+        let loader = TypeDef::add_nested_type(
+            &utility,
+            TypeDef {
+                flags: TypeAttributes::NestedPrivate,
+                name: "<>c".into(),
+                ..Default::default()
+            },
         );
+        let cached_row = module
+            .add_static_class("Panda", "ExampleTableData")
+            .unwrap();
+        let cached_type = TypeSig::class(TypeDefOrRef::TypeDef(cached_row));
+        let getter = TypeDef::add_method(
+            &loader,
+            Method::new(
+                MethodFlags::Assem | MethodFlags::Static | MethodFlags::SpecialName,
+                "get_Cache",
+                MethodSig::new_static(cached_type.clone(), vec![]),
+            ),
+        );
+        loader.get_mut().properties.push(Entry::new(Property {
+            name: "Cache".into(),
+            signature: PropertySig {
+                ty: cached_type,
+                ..Default::default()
+            },
+            getter: Some(getter),
+            ..Default::default()
+        }));
+        let row = module
+            .add_static_class("Panda", "ExampleTableBase")
+            .unwrap();
+        TypeDef::add_method(
+            &loader,
+            Method::new(
+                MethodFlags::Assem | MethodFlags::Static,
+                "Load",
+                MethodSig::new_static(TypeSig::class(TypeDefOrRef::TypeDef(row.clone())), vec![]),
+            ),
+        );
+        for (name, ty) in [("ZId", TypeSig::INT64), ("AName", TypeSig::STRING)] {
+            let getter = TypeDef::add_method(
+                &row,
+                Method::public_static(
+                    format!("get_{name}"),
+                    MethodSig::new_static(ty.clone(), vec![]),
+                ),
+            );
+            row.get_mut().properties.push(Entry::new(Property {
+                name: name.into(),
+                signature: PropertySig {
+                    ty,
+                    ..Default::default()
+                },
+                getter: Some(getter),
+                ..Default::default()
+            }));
+        }
+
+        let guid = module.corlib_type("System.Guid").unwrap();
+        let mut field = ManagedField::new(
+            FieldFlags::Static | FieldFlags::HasFieldRVA,
+            "Data",
+            FieldSig {
+                ty: TypeSig::value_type(guid),
+            },
+        );
+        field.initial_value = Some(vec![0; 16]);
+        TypeDef::add_field(&utility, field);
+        module.write_to_path(&path).unwrap();
+
+        let tables = read_tables(&path).unwrap();
+        let [table] = tables.as_slice() else {
+            panic!("expected one table, got {tables:?}");
+        };
+        assert_eq!(table.name, "ExampleTable");
+        assert!(matches!(
+            table.fields.as_slice(),
+            [Field { name: id, kind: FieldKind::I64 }, Field { name, kind: FieldKind::String }]
+                if id == "ZId" && name == "AName"
+        ));
     }
 
     #[test]

@@ -10,7 +10,7 @@ license = "GPL-3.0-or-later"
 anyhow = "1"
 camino = "1"
 clap = { version = "4", features = ["derive"] }
-dotnetdll = "0.5"
+hao = "0.0.12"
 hao-il2cpp = "0.0.7"
 indicatif = "0.18"
 prost = "0.14"
