@@ -3,6 +3,10 @@ use std::collections::{BTreeMap, HashMap};
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 
+mod format;
+
+pub(crate) use format::ZtableFormat;
+
 use crate::metadata::{Field, FieldKind};
 
 pub(crate) struct Localization {

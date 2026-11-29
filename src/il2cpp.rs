@@ -1,8 +1,12 @@
+use std::fs;
+
 use anyhow::{Context, Result, bail};
 use camino::{Utf8Path, Utf8PathBuf};
 use hao_il2cpp::Game;
 use tempfile::TempDir;
 use tracing::info;
+
+const TABLE_DLL: &str = "Panda.Table.dll";
 
 pub(crate) struct Dll {
     path: Utf8PathBuf,
@@ -17,7 +21,7 @@ impl Dll {
 
 pub(crate) fn resolve(pkg: &Utf8Path, directory: Option<&Utf8Path>) -> Result<Dll> {
     if let Some(directory) = directory {
-        let path = directory.join("Panda.Table.dll");
+        let path = directory.join(TABLE_DLL);
         if !path.is_file() {
             bail!("Panda.Table.dll not found in {directory}");
         }
@@ -25,6 +29,16 @@ pub(crate) fn resolve(pkg: &Utf8Path, directory: Option<&Utf8Path>) -> Result<Dl
         return Ok(Dll { path, _temp: None });
     }
     generate(pkg)
+}
+
+pub(crate) fn write_dummy_dll(pkg: &Utf8Path, output: &Utf8Path) -> Result<()> {
+    let dll = generate(pkg)?;
+    fs::create_dir_all(output)?;
+    let output = output.join(TABLE_DLL);
+    fs::copy(dll.path(), &output)
+        .with_context(|| format!("failed to write Panda.Table.dll to {output}"))?;
+    info!(path = %output, "Panda.Table.dll written");
+    Ok(())
 }
 
 fn game_file_paths(pkg: &Utf8Path) -> Result<(Utf8PathBuf, Utf8PathBuf)> {
@@ -60,13 +74,13 @@ fn generate(pkg: &Utf8Path) -> Result<Dll> {
         .generate()
         .context("failed to generate IL2CPP dummy assemblies")?
         .into_iter()
-        .find(|assembly| assembly.file_name == "Panda.Table.dll")
+        .find(|assembly| assembly.file_name == TABLE_DLL)
         .context("IL2CPP metadata does not contain Panda.Table.dll")?;
 
     let temp = tempfile::tempdir().context("failed to create temporary DLL directory")?;
     let path = Utf8Path::from_path(temp.path())
         .context("temporary DLL directory path is not valid UTF-8")?
-        .join("Panda.Table.dll");
+        .join(TABLE_DLL);
     assembly
         .module
         .write_to_path(&path)
@@ -80,9 +94,30 @@ fn generate(pkg: &Utf8Path) -> Result<Dll> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
     use super::*;
+    use crate::{Args, Command};
+    use clap::Parser;
+    use rstest::rstest;
+
+    fn game_pkg(root: &Utf8Path) -> Utf8PathBuf {
+        let package = root.join("Game_Data/StreamingAssets/container/meta.pkg");
+        fs::create_dir_all(package.parent().unwrap()).unwrap();
+        fs::write(&package, []).unwrap();
+        package
+    }
+
+    #[test]
+    fn parses_il2cpp_paths() {
+        let Command::Il2cpp(args) =
+            Args::try_parse_from(["bpsr-tool", "il2cpp", "-p", "meta.pkg", "-o", "DummyDll"])
+                .unwrap()
+                .command
+        else {
+            panic!("expected il2cpp command");
+        };
+        assert_eq!(args.pkg, "meta.pkg");
+        assert_eq!(args.output, "DummyDll");
+    }
 
     #[test]
     fn derives_game_files_from_pkg() {
@@ -104,34 +139,51 @@ mod tests {
         assert_eq!(dll.path(), directory.join("Panda.Table.dll"));
     }
 
-    #[test]
-    fn reports_both_missing_game_files() {
+    #[rstest]
+    #[case::neither_file_exists(false, false)]
+    #[case::assembly_missing(false, true)]
+    #[case::metadata_missing(true, false)]
+    fn reports_required_game_files(#[case] has_assembly: bool, #[case] has_metadata: bool) {
         let temp = tempfile::tempdir().unwrap();
-        let root = Utf8PathBuf::try_from(temp.path().to_owned()).unwrap();
-        let pkg = root.join("Game_Data/StreamingAssets/container/meta.pkg");
-        fs::create_dir_all(pkg.parent().unwrap()).unwrap();
-        fs::write(&pkg, []).unwrap();
-        let expected = game_file_paths(&pkg.canonicalize_utf8().unwrap()).unwrap();
+        let root = Utf8Path::from_path(temp.path())
+            .unwrap()
+            .canonicalize_utf8()
+            .unwrap();
+        let pkg = game_pkg(&root);
+        let assembly = root.join("GameAssembly.dll");
+        let metadata = root
+            .join("Game_Data")
+            .join("il2cpp_data/Metadata/global-metadata.dat");
+        if has_assembly {
+            fs::write(&assembly, []).unwrap();
+        }
+        if has_metadata {
+            fs::create_dir_all(metadata.parent().unwrap()).unwrap();
+            fs::write(&metadata, []).unwrap();
+        }
 
-        let error = resolve(&pkg, None).err().unwrap();
+        let error = resolve(&pkg, None)
+            .err()
+            .expect("missing game inputs should fail");
         let message = format!("{error:#}");
-        assert!(message.contains(expected.0.as_str()));
-        assert!(message.contains(expected.1.as_str()));
+        assert!(message.contains("automatic DLL generation requires game files"));
+        assert!(message.contains(assembly.as_str()), "{message}");
+        assert!(message.contains(metadata.as_str()), "{message}");
     }
 
     #[test]
     fn reports_unsupported_metadata_version() {
         let temp = tempfile::tempdir().unwrap();
         let root = Utf8Path::from_path(temp.path()).unwrap();
-        let pkg = root.join("Game_Data/StreamingAssets/container/meta.pkg");
-        fs::create_dir_all(pkg.parent().unwrap()).unwrap();
-        fs::write(&pkg, []).unwrap();
-        let (assembly, metadata) = game_file_paths(&pkg).unwrap();
-        fs::write(assembly, []).unwrap();
+        let pkg = game_pkg(root);
+        let metadata = root.join("Game_Data/il2cpp_data/Metadata/global-metadata.dat");
+        fs::write(root.join("GameAssembly.dll"), []).unwrap();
         fs::create_dir_all(metadata.parent().unwrap()).unwrap();
         fs::write(metadata, [0xaf, 0x1b, 0xb1, 0xfa, 30, 0, 0, 0]).unwrap();
 
-        let error = resolve(&pkg, None).err().unwrap();
+        let error = resolve(&pkg, None)
+            .err()
+            .expect("unsupported metadata should fail");
         assert!(matches!(
             error.downcast_ref::<hao_il2cpp::Error>(),
             Some(hao_il2cpp::Error::UnsupportedVersion(30))
