@@ -1,13 +1,15 @@
 use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Context, Result, bail};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 mod format;
+mod pools;
 
 pub(crate) use format::ZtableFormat;
+use pools::Pools;
 
-use crate::metadata::{Field, FieldKind};
+use crate::metadata::Field;
 
 pub(crate) struct Localization {
     values: HashMap<i32, String>,
@@ -44,8 +46,11 @@ impl Localization {
             .collect();
         Ok(Self { values })
     }
-    fn get(&self, key: i32) -> String {
-        self.values.get(&key).cloned().unwrap_or_default()
+    fn get(&self, key: i32) -> &str {
+        self.values
+            .get(&key)
+            .map(String::as_str)
+            .unwrap_or_default()
     }
 }
 
@@ -66,15 +71,7 @@ pub(crate) fn parse(bytes: &[u8], fields: &[Field], localization: &Localization)
             .checked_add(data_offset)
             .context("table data offset overflow")?,
     )?;
-    let mut pools = HashMap::new();
-    for _ in 0..pool_count {
-        let kind = reader.i32()?;
-        let length = reader.count()?;
-        let data = reader.bytes(length)?.to_vec();
-        if kind != 0 {
-            pools.insert(kind, data);
-        }
-    }
+    let pools = Pools::parse(&mut reader, pool_count, localization)?;
     let mut output = BTreeMap::new();
     for (index, key) in rows.into_iter().enumerate() {
         let start = row_base
@@ -89,241 +86,11 @@ pub(crate) fn parse(bytes: &[u8], fields: &[Field], localization: &Localization)
                 break;
             }
             used += size;
-            object.insert(
-                field.name.clone(),
-                read_field(&mut row, &field.kind, &pools, localization)?,
-            );
+            object.insert(field.name.clone(), pools.read_field(&mut row, &field.kind)?);
         }
         output.insert(key.to_string(), Value::Object(object));
     }
     Ok(serde_json::to_value(output)?)
-}
-
-fn read_field(
-    reader: &mut Reader<'_>,
-    kind: &FieldKind,
-    pools: &HashMap<i32, Vec<u8>>,
-    loc: &Localization,
-) -> Result<Value> {
-    Ok(match kind {
-        FieldKind::I32 => json!(reader.i32()?),
-        FieldKind::I64 => json!(reader.i64()?),
-        FieldKind::Bool => json!(reader.u8()? != 0),
-        FieldKind::F32 => json!(reader.f32()?),
-        FieldKind::String => json!(read_string(pool(pools, 6), reader.i32()?, loc)),
-        FieldKind::Vector2 => json!({"x": reader.f32()?, "y": reader.f32()?}),
-        FieldKind::Vector3 => json!({"x": reader.f32()?, "y": reader.f32()?, "z": reader.f32()?}),
-        FieldKind::Int32Array => json!(read_array::<4, _>(
-            pool(pools, 1),
-            reader.i32()?,
-            i32::from_le_bytes
-        )),
-        FieldKind::Int64Array => json!(read_array::<8, _>(
-            pool(pools, 2),
-            reader.i32()?,
-            i64::from_le_bytes
-        )),
-        FieldKind::NumberArray => json!(read_array::<4, _>(
-            pool(pools, 3),
-            reader.i32()?,
-            f32::from_le_bytes
-        )),
-        FieldKind::Vector2Array => json!(read_vectors(pool(pools, 7), reader.i32()?, 2)),
-        FieldKind::Vector3Array => json!(read_vectors(pool(pools, 8), reader.i32()?, 3)),
-        FieldKind::StringArray => json!(read_string_array(
-            pool(pools, 1),
-            pool(pools, 6),
-            reader.i32()?,
-            loc,
-            false
-        )),
-        FieldKind::MlStringArray => json!(read_string_array(
-            pool(pools, 1),
-            &[],
-            reader.i32()?,
-            loc,
-            true
-        )),
-        FieldKind::Int32Table => json!(read_nested_i32(pool(pools, 1), reader.i32()?)),
-        FieldKind::StringTable => json!(read_nested_strings(
-            pool(pools, 1),
-            pool(pools, 6),
-            reader.i32()?,
-            loc,
-            false
-        )),
-        FieldKind::StringTripleArray => json!(read_string_triples(
-            pool(pools, 1),
-            pool(pools, 6),
-            reader.i32()?,
-            loc
-        )),
-        FieldKind::MlStringTable => json!(read_nested_strings(
-            pool(pools, 1),
-            &[],
-            reader.i32()?,
-            loc,
-            true
-        )),
-        FieldKind::NumberTable => json!(read_number_table(
-            pool(pools, 1),
-            pool(pools, 3),
-            reader.i32()?
-        )),
-        FieldKind::KvIntInt => json!(read_int_map(pool(pools, 4), reader.i32()?)),
-        FieldKind::Other => json!(reader.i32()?),
-    })
-}
-
-fn pool(pools: &HashMap<i32, Vec<u8>>, kind: i32) -> &[u8] {
-    pools.get(&kind).map(Vec::as_slice).unwrap_or_default()
-}
-
-fn read_string(pool: &[u8], index: i32, loc: &Localization) -> String {
-    let Ok(index) = usize::try_from(index) else {
-        return String::new();
-    };
-    let Some(length) = pool
-        .get(index..index + 2)
-        .map(|v| i16::from_le_bytes(v.try_into().unwrap()))
-    else {
-        return loc.get(index as i32);
-    };
-    let Ok(length) = usize::try_from(length) else {
-        return String::new();
-    };
-    std::str::from_utf8(pool.get(index + 2..index + 2 + length).unwrap_or_default())
-        .unwrap_or_default()
-        .to_owned()
-}
-
-fn read_array<const N: usize, T>(
-    pool: &[u8],
-    index: i32,
-    convert: impl Fn([u8; N]) -> T,
-) -> Vec<T> {
-    if index <= 0 {
-        return vec![];
-    }
-    let index = index as usize;
-    let count = pool
-        .get(index..index + 2)
-        .map(|v| i16::from_le_bytes(v.try_into().unwrap()))
-        .unwrap_or(0)
-        .max(0) as usize;
-    (0..count)
-        .filter_map(|i| pool.get(index + 2 + i * N..index + 2 + (i + 1) * N))
-        .map(|v| convert(v.try_into().unwrap()))
-        .collect()
-}
-
-fn read_vectors(pool: &[u8], index: i32, dimensions: usize) -> Vec<Value> {
-    if index <= 0 {
-        return vec![];
-    }
-    let index = index as usize;
-    let count = pool
-        .get(index..index + 2)
-        .map(|v| i16::from_le_bytes(v.try_into().unwrap()))
-        .unwrap_or(0)
-        .max(0) as usize;
-    (0..count)
-        .filter_map(|i| {
-            let start = index + 2 + i * dimensions * 4;
-            let values: Vec<_> = (0..dimensions)
-                .map(|d| {
-                    pool.get(start + d * 4..start + (d + 1) * 4)
-                        .map(|v| f32::from_le_bytes(v.try_into().unwrap()))
-                })
-                .collect::<Option<_>>()?;
-            Some(if dimensions == 2 {
-                json!({"x":values[0],"y":values[1]})
-            } else {
-                json!({"x":values[0],"y":values[1],"z":values[2]})
-            })
-        })
-        .collect()
-}
-
-fn read_string_array(
-    ints: &[u8],
-    strings: &[u8],
-    index: i32,
-    loc: &Localization,
-    localized: bool,
-) -> Vec<String> {
-    read_array::<4, _>(ints, index, i32::from_le_bytes)
-        .into_iter()
-        .map(|v| {
-            if localized {
-                loc.get(v)
-            } else {
-                read_string(strings, v, loc)
-            }
-        })
-        .collect()
-}
-fn read_nested_i32(pool: &[u8], index: i32) -> Vec<Vec<i32>> {
-    read_array::<4, _>(pool, index, i32::from_le_bytes)
-        .into_iter()
-        .map(|v| read_array::<4, _>(pool, v, i32::from_le_bytes))
-        .collect()
-}
-fn read_nested_strings(
-    ints: &[u8],
-    strings: &[u8],
-    index: i32,
-    loc: &Localization,
-    localized: bool,
-) -> Vec<Vec<String>> {
-    read_array::<4, _>(ints, index, i32::from_le_bytes)
-        .into_iter()
-        .map(|v| read_string_array(ints, strings, v, loc, localized))
-        .collect()
-}
-fn read_number_table(ints: &[u8], numbers: &[u8], index: i32) -> Vec<Vec<f32>> {
-    read_array::<4, _>(ints, index, i32::from_le_bytes)
-        .into_iter()
-        .map(|v| read_array::<4, _>(numbers, v, f32::from_le_bytes))
-        .collect()
-}
-fn read_string_triples(
-    ints: &[u8],
-    strings: &[u8],
-    index: i32,
-    loc: &Localization,
-) -> Vec<Vec<String>> {
-    read_array::<4, _>(ints, index, i32::from_le_bytes)
-        .into_iter()
-        .flat_map(|outer| {
-            read_array::<4, _>(ints, outer, i32::from_le_bytes)
-                .into_iter()
-                .filter(|inner| *inner > 0)
-                .map(|inner| read_string_array(ints, strings, inner, loc, false))
-                .collect::<Vec<_>>()
-        })
-        .collect()
-}
-fn read_int_map(pool: &[u8], index: i32) -> BTreeMap<i32, i32> {
-    if index <= 0 {
-        return BTreeMap::new();
-    }
-    let index = index as usize;
-    let count = pool
-        .get(index..index + 2)
-        .map(|v| i16::from_le_bytes(v.try_into().unwrap()))
-        .unwrap_or(0)
-        .max(0) as usize;
-    (0..count)
-        .filter_map(|i| {
-            let key = pool.get(index + 2 + i * 4..index + 6 + i * 4)?;
-            let value = pool.get(index + 6 + i * 4..index + 10 + i * 4)?;
-            Some((
-                i32::from_le_bytes(key.try_into().unwrap()),
-                i32::from_le_bytes(value.try_into().unwrap()),
-            ))
-        })
-        .collect()
 }
 
 struct Reader<'a> {
@@ -358,17 +125,28 @@ impl<'a> Reader<'a> {
         self.position = position;
         Ok(())
     }
+    fn fixed<const N: usize>(&mut self) -> Result<[u8; N]> {
+        let bytes = self
+            .bytes
+            .get(self.position..)
+            .and_then(<[u8]>::first_chunk)
+            .context("truncated data")?;
+        self.position += N;
+        Ok(*bytes)
+    }
+
     fn u8(&mut self) -> Result<u8> {
-        Ok(self.bytes(1)?[0])
+        let [byte] = self.fixed()?;
+        Ok(byte)
     }
     fn i32(&mut self) -> Result<i32> {
-        Ok(i32::from_le_bytes(self.bytes(4)?.try_into().unwrap()))
+        Ok(i32::from_le_bytes(self.fixed()?))
     }
     fn i64(&mut self) -> Result<i64> {
-        Ok(i64::from_le_bytes(self.bytes(8)?.try_into().unwrap()))
+        Ok(i64::from_le_bytes(self.fixed()?))
     }
     fn f32(&mut self) -> Result<f32> {
-        Ok(f32::from_le_bytes(self.bytes(4)?.try_into().unwrap()))
+        Ok(f32::from_le_bytes(self.fixed()?))
     }
     fn count(&mut self) -> Result<usize> {
         usize::try_from(self.i32()?).context("negative count")
@@ -393,44 +171,124 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn reads_pool_array() {
-        let pool = [0, 0, 2, 0, 3, 0, 0, 0, 5, 0, 0, 0];
-        assert_eq!(read_array::<4, _>(&pool, 2, i32::from_le_bytes), [3, 5]);
-    }
+    use crate::metadata::FieldKind;
+    use rstest::rstest;
+    use serde_json::json;
 
-    #[test]
-    fn parses_localization_and_table_row() {
-        let localization = Localization::parse(&[0; 16]).unwrap();
+    fn table_bytes(rows: &[(i64, &[u8])], pools: &[(i32, &[u8])]) -> Vec<u8> {
+        let data_size = rows.iter().map(|(_, bytes)| bytes.len()).sum::<usize>();
         let mut table = Vec::new();
         table.extend(0_i64.to_le_bytes());
-        table.extend(1_i32.to_le_bytes());
-        table.extend(1_i32.to_le_bytes());
-        table.extend(8_i32.to_le_bytes());
-        table.extend(42_i64.to_le_bytes());
-        table.extend(7_i32.to_le_bytes());
-        table.extend(0_i32.to_le_bytes());
-        table.extend(6_i32.to_le_bytes());
-        table.extend(5_i32.to_le_bytes());
-        table.extend([3, 0, b'a', b'b', b'c']);
-        let fields = [
-            Field {
-                name: "Value".into(),
-                kind: FieldKind::I32,
-            },
-            Field {
-                name: "Name".into(),
-                kind: FieldKind::String,
-            },
-        ];
-        let value = parse(&table, &fields, &localization).unwrap();
-        assert_eq!(value["42"]["Value"], 7);
-        assert_eq!(value["42"]["Name"], "abc");
+        for count in [rows.len(), pools.len(), data_size] {
+            table.extend(i32::try_from(count).unwrap().to_le_bytes());
+        }
+        for (key, _) in rows {
+            table.extend(key.to_le_bytes());
+        }
+        for (_, bytes) in rows {
+            table.extend_from_slice(bytes);
+        }
+        for (kind, bytes) in pools {
+            table.extend(kind.to_le_bytes());
+            table.extend(i32::try_from(bytes.len()).unwrap().to_le_bytes());
+            table.extend_from_slice(bytes);
+        }
+        table
     }
 
     #[test]
-    fn reads_int_map_like_original() {
-        let pool = [0, 0, 2, 0, 10, 0, 0, 0, 20, 0, 0, 0, 30, 0, 0, 0];
-        assert_eq!(read_int_map(&pool, 2), BTreeMap::from([(10, 20), (20, 30)]));
+    fn decodes_rows_with_inline_and_localized_strings() {
+        let translated = "한".repeat(64);
+        let mut localization = Vec::new();
+        for word in [1_i32, 99, 0, 1] {
+            localization.extend(word.to_le_bytes());
+        }
+        localization.extend([0xc0, 0x01]); // 192 UTF-8 bytes as a .NET 7-bit length.
+        localization.extend_from_slice(translated.as_bytes());
+        localization.extend([0; 8]);
+        let localization = Localization::parse(&localization).unwrap();
+
+        let row = |flag: u8, value: i32, string_index: i32| {
+            let mut data = vec![flag];
+            data.extend(value.to_le_bytes());
+            for coordinate in [1.0_f32, 2.0, 3.0] {
+                data.extend(coordinate.to_le_bytes());
+            }
+            data.extend(string_index.to_le_bytes());
+            data
+        };
+        let table = table_bytes(
+            &[(42, &row(1, 7, 0)), (12, &row(0, 9, 99))],
+            &[(6, b"\x03\x00abc")],
+        );
+        let fields = [
+            ("Key", FieldKind::I64),
+            ("Active", FieldKind::Bool),
+            ("Value", FieldKind::I32),
+            ("Position", FieldKind::Vector3),
+            ("Name", FieldKind::String),
+            ("Trailing", FieldKind::Bool),
+        ]
+        .map(|(name, kind)| Field {
+            name: name.into(),
+            kind,
+        });
+
+        let value = parse(&table, &fields, &localization).unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "42": { "Active": true, "Value": 7, "Position": { "x": 1.0, "y": 2.0, "z": 3.0 }, "Name": "abc" },
+                "12": { "Active": false, "Value": 9, "Position": { "x": 1.0, "y": 2.0, "z": 3.0 }, "Name": translated }
+            })
+        );
+    }
+
+    #[rstest]
+    #[case::inline(FieldKind::StringTable, "inline")]
+    #[case::localized(FieldKind::MlStringTable, "localized")]
+    fn decodes_nested_strings_from_the_selected_source(
+        #[case] kind: FieldKind,
+        #[case] expected: &str,
+    ) {
+        let mut localization = Vec::new();
+        for word in [1_i32, 0, 0, 1] {
+            localization.extend(word.to_le_bytes());
+        }
+        localization.extend(b"\x09localized");
+        localization.extend([0; 8]);
+        let localization = Localization::parse(&localization).unwrap();
+
+        // The outer array at offset 8 references the inner array at offset 2.
+        let mut offsets = vec![0; 2];
+        for index in [0_i32, 2] {
+            offsets.extend(1_i16.to_le_bytes());
+            offsets.extend(index.to_le_bytes());
+        }
+        let table = table_bytes(
+            &[(42, &8_i32.to_le_bytes())],
+            &[(1, &offsets), (6, b"\x06\x00inline")],
+        );
+        let fields = [Field {
+            name: "Words".into(),
+            kind,
+        }];
+
+        assert_eq!(
+            parse(&table, &fields, &localization).unwrap(),
+            json!({"42": {"Words": [[expected]]}})
+        );
+    }
+
+    #[rstest]
+    #[case::header(vec![0; 11], "truncated data")]
+    #[case::row_key(table_bytes(&[(42, &[])], &[])[..25].to_vec(), "truncated data")]
+    #[case::row_data(table_bytes(&[(42, &[0; 4])], &[])[..31].to_vec(), "offset outside data")]
+    #[case::pool(table_bytes(&[], &[(6, b"abc")])[..30].to_vec(), "truncated data")]
+    fn rejects_truncated_tables(#[case] table: Vec<u8>, #[case] expected: &str) {
+        let localization = Localization::parse(&[0; 16]).unwrap();
+
+        let error = parse(&table, &[], &localization).unwrap_err();
+        assert_eq!(error.to_string(), expected);
     }
 }
