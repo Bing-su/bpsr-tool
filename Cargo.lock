@@ -454,9 +454,9 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "hao"
-version = "0.0.11"
+version = "0.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d5cc989e60678f3d421894f4d39d593f06c6f62727ee4ad64dcafc8489deeb2c"
+checksum = "42532d65b4bce5e6528e7e6b3488d78dff2de74603c130ba862478d019db23d2"
 dependencies = [
  "bitflags",
  "pewter",
@@ -467,9 +467,9 @@ dependencies = [
 
 [[package]]
 name = "hao-il2cpp"
-version = "0.0.6"
+version = "0.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e255dcd97fe56094cac555528e0a09aac8be4c129ec8049842ce3b9176b36434"
+checksum = "a747cb603342d9d407f5689744b7d1f2399db72459d2bafe70aecb6f542bb94c"
 dependencies = [
  "hao",
  "pewter",
