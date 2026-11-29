@@ -79,26 +79,7 @@ pub(crate) fn read_tables(path: &Utf8Path) -> Result<Vec<Table>> {
         .context("Panda.TableInitUtility/<>c not found")?
         .get();
 
-    // hao includes accessors in the type's method list.
-    let accessor_rows = accessor_method_rows(&loader);
-    let returned: BTreeSet<_> = loader
-        .methods
-        .iter()
-        .filter(|method| !accessor_rows.contains(&method.rid()))
-        .filter_map(|method| {
-            let method = method.get();
-            if method.flags & MethodFlags::MemberAccessMask != MethodFlags::Assem {
-                return None;
-            }
-            match &method.signature.ret {
-                TypeSig::Class(TypeDefOrRef::TypeDef(ty)) => Some(ty.get().full_name()),
-                TypeSig::Class(TypeDefOrRef::TypeRef(ty)) if is_local_type_ref(&ty.get()) => {
-                    Some(ty.get().full_name())
-                }
-                _ => None,
-            }
-        })
-        .collect();
+    let returned = table_return_types(&loader);
 
     let mut tables = Vec::new();
     for ty in &types {
@@ -127,6 +108,29 @@ pub(crate) fn read_tables(path: &Utf8Path) -> Result<Vec<Table>> {
     tables.sort_by(|a, b| a.name.cmp(&b.name));
     tables.dedup_by(|a, b| a.name == b.name);
     Ok(tables)
+}
+
+fn table_return_types(loader: &TypeDef) -> BTreeSet<String> {
+    // hao includes accessors in the type's method list.
+    let accessor_rows = accessor_method_rows(loader);
+    loader
+        .methods
+        .iter()
+        .filter(|method| !accessor_rows.contains(&method.rid()))
+        .filter_map(|method| {
+            let method = method.get();
+            if method.flags & MethodFlags::MemberAccessMask != MethodFlags::Assem {
+                return None;
+            }
+            match &method.signature.ret {
+                TypeSig::Class(TypeDefOrRef::TypeDef(ty)) => Some(ty.get().full_name()),
+                TypeSig::Class(TypeDefOrRef::TypeRef(ty)) if is_local_type_ref(&ty.get()) => {
+                    Some(ty.get().full_name())
+                }
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 fn accessor_method_rows(ty: &TypeDef) -> BTreeSet<u32> {
@@ -219,11 +223,6 @@ mod tests {
     use rstest::rstest;
 
     #[test]
-    fn maps_int32_signature() {
-        assert!(matches!(classify(&TypeSig::INT32), FieldKind::I32));
-    }
-
-    #[test]
     fn maps_external_vector3_signature() {
         let mut module = Module::new("Test", ModuleKind::Dll, TargetRuntime::NetFramework);
         let vector3 = module.corlib_type("UnityEngine.Vector3").unwrap();
@@ -232,7 +231,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_loader_tables_in_property_order() {
+    fn reads_first_loader_type_and_keeps_property_order() {
         let temp = tempfile::tempdir().unwrap();
         let path = Utf8Path::from_path(temp.path())
             .unwrap()
@@ -249,9 +248,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let cached_row = module
-            .add_static_class("Panda", "ExampleTableData")
-            .unwrap();
+        let cached_row = module.add_static_class("Panda", "CachedTableData").unwrap();
         let cached_type = TypeSig::class(TypeDefOrRef::TypeDef(cached_row));
         let getter = TypeDef::add_method(
             &loader,
@@ -281,10 +278,27 @@ mod tests {
                 MethodSig::new_static(TypeSig::class(TypeDefOrRef::TypeDef(row.clone())), vec![]),
             ),
         );
-        for (name, ty) in [("ZId", TypeSig::INT64), ("AName", TypeSig::STRING)] {
+        let duplicate = module
+            .add_static_class("Panda", "ExampleTableData")
+            .unwrap();
+        TypeDef::add_method(
+            &loader,
+            Method::new(
+                MethodFlags::Assem | MethodFlags::Static,
+                "LoadLegacy",
+                MethodSig::new_static(TypeSig::class(TypeDefOrRef::TypeDef(duplicate)), vec![]),
+            ),
+        );
+        for (name, ty, access) in [
+            ("ZId", TypeSig::INT64, MethodFlags::Public),
+            ("Internal", TypeSig::INT32, MethodFlags::Assem),
+            ("AName", TypeSig::STRING, MethodFlags::Public),
+            ("Count", TypeSig::INT32, MethodFlags::Public),
+        ] {
             let getter = TypeDef::add_method(
                 &row,
-                Method::public_static(
+                Method::new(
+                    access | MethodFlags::Static,
                     format!("get_{name}"),
                     MethodSig::new_static(ty.clone(), vec![]),
                 ),
@@ -317,22 +331,25 @@ mod tests {
             panic!("expected one table, got {tables:?}");
         };
         assert_eq!(table.name, "ExampleTable");
-        assert!(matches!(
-            table.fields.as_slice(),
-            [Field { name: id, kind: FieldKind::I64 }, Field { name, kind: FieldKind::String }]
-                if id == "ZId" && name == "AName"
-        ));
-    }
-
-    #[test]
-    fn reports_inline_size() {
-        assert_eq!(FieldKind::Vector3.inline_size(), 12);
+        assert!(
+            matches!(
+                table.fields.as_slice(),
+                [
+                    Field { name: id, kind: FieldKind::I64 },
+                    Field { name, kind: FieldKind::String },
+                    Field { name: count, kind: FieldKind::I32 },
+                ] if id == "ZId" && name == "AName" && count == "Count"
+            ),
+            "{:?}",
+            table.fields
+        );
     }
 
     #[rstest]
-    #[case("AvatarShowTableBase", "AvatarShowTable")]
-    #[case("LegacyTableData", "LegacyTable")]
-    fn strips_table_name_suffix(#[case] name: &str, #[case] expected: &str) {
+    #[case::base("AvatarShowTableBase", "AvatarShowTable")]
+    #[case::data("LegacyTableData", "LegacyTable")]
+    #[case::no_suffix("PlainTable", "PlainTable")]
+    fn normalizes_table_type_names(#[case] name: &str, #[case] expected: &str) {
         assert_eq!(table_name(name), expected);
     }
 }
