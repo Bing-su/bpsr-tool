@@ -87,7 +87,7 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
 name = "bpsr-tool"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "camino",
@@ -374,9 +374,9 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "hao"
-version = "0.0.12"
+version = "0.0.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42532d65b4bce5e6528e7e6b3488d78dff2de74603c130ba862478d019db23d2"
+checksum = "0ca60bcbee8c099d7d3a619cc57a1a021384de558abd8ba75ab895aea5529c24"
 dependencies = [
  "bitflags",
  "pewter",
@@ -387,9 +387,9 @@ dependencies = [
 
 [[package]]
 name = "hao-il2cpp"
-version = "0.0.7"
+version = "0.0.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a747cb603342d9d407f5689744b7d1f2399db72459d2bafe70aecb6f542bb94c"
+checksum = "4e337d7aeb93330be73c1cb10510657f25a47a2ec5ad5c7200835771ac750ed4"
 dependencies = [
  "hao",
  "pewter",
@@ -686,9 +686,9 @@ checksum = "ba39f3699c378cd8970968dcbff9c43159ea4cfbd88d43c00b22f2ef10a435d2"
 
 [[package]]
 name = "rstest"
-version = "0.29.0"
+version = "0.29.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1493d41b35c0ca33433425bd25fc76f9595f2d6031727bc54a86317d73974f05"
+checksum = "ddccc32d6bd1be19116efd2c550447d9bfc8f1751afa298ca10b97cf843dbcc7"
 dependencies = [
  "futures-timer",
  "futures-util",
@@ -697,9 +697,9 @@ dependencies = [
 
 [[package]]
 name = "rstest_macros"
-version = "0.29.0"
+version = "0.29.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "05c7b2f315394a42e73034681345115eaa5ee454617c3f7bf802dab2a5c02f6c"
+checksum = "25018259fbc1cbcb0d01b5b3bc2296c1bbe2e20d0e72efe81dde11e860b7e3b4"
 dependencies = [
  "cfg-if",
  "glob",

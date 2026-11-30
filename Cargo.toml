@@ -1,6 +1,6 @@
 [package]
 name = "bpsr-tool"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 description = "Blue Protocol: Star Resonance data extractor"
 repository = "https://github.com/Bing-su/bpsr-tool"
@@ -10,8 +10,8 @@ license = "GPL-3.0-or-later"
 anyhow = "1"
 camino = "1"
 clap = { version = "4", features = ["derive"] }
-hao = "0.0.12"
-hao-il2cpp = "0.0.7"
+hao = "0.0.13"
+hao-il2cpp = "0.0.8"
 indicatif = "0.18"
 prost = "0.14"
 prost-types = "0.14"

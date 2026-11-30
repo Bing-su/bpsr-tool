@@ -1,3 +1,47 @@
+## [0.6.0] - 2026-11-30
+
+### 🚜 Refactor
+
+- Replace Il2CppInspectorRedux with hao-il2cpp
+- Read Panda.Table metadata with hao
+- Separate extraction from package internals
+- Simplify ZTable pool decoding
+- Isolate table loader discovery
+- Streamline protobuf rendering
+
+### 🧪 Testing
+
+- Cover extraction through the CLI
+
+### ⚙️ Miscellaneous Tasks
+
+- Update dependencies
+- Ignore generated game files archive
+- Update dependencies
+- Add Intel macOS and ARM Windows release builds
+- Update hao-il2cpp to 0.0.7
+- Release v0.6.0
+
+## [0.5.0] - 2026-10-02
+
+### 🚀 Features
+
+- Add JSON array output format
+
+### 🐛 Bug Fixes
+
+- Remove tracing env filter
+
+### 🧪 Testing
+
+- Parameterize tests
+
+### ⚙️ Miscellaneous Tasks
+
+- Update deps
+- Update deps
+- Release v0.5.0
+
 ## [0.4.0] - 2026-08-04
 
 ### 🚀 Features
