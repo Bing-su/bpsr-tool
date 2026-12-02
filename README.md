@@ -7,6 +7,7 @@ It can:
 - reconstruct localized ZTables from `Panda.Table.dll`
 - dump protobuf descriptors
 - extract Lua, UnityFS, and unknown assets from PKG containers
+- export resource addresses, sprites, and bundle dependencies as NDJSON
 
 ## Usage
 
@@ -35,6 +36,24 @@ bpsr-tool extract --pkg <meta.pkg> --output <directory> [--dll <DummyDll>] [--al
 
 Use `--all` to extract the remaining package entries, and add
 `--asset-bundles` to include UnityFS bundles.
+
+### Resource catalog
+
+```bash
+bpsr-tool catalog --pkg <meta.pkg> [--output <directory>]
+```
+
+The command reads `catalog.db.text` from the package and writes one JSON object
+per line under `Catalog/`. The output directory defaults to `extracted`.
+
+| File               | Fields                                                         |
+| ------------------ | -------------------------------------------------------------- |
+| `addresses.ndjson` | `address`, `address_hash`, `bundle_key`                        |
+| `sprites.ndjson`   | `sprite_hash`, `sprite_name`, `atlas_address_hash`             |
+| `bundles.ndjson`   | `bundle_key`, `dependencies` (array of referenced bundle keys) |
+
+Special addresses are exported as aliases when their address hash resolves to
+a bundle. An alias that repeats a standard address is emitted once.
 
 ## DLL generation
 

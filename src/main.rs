@@ -1,3 +1,4 @@
+mod catalog;
 mod extract;
 mod il2cpp;
 mod metadata;
@@ -21,8 +22,20 @@ struct Args {
 enum Command {
     /// Extract localized ZTables and package entries from meta.pkg.
     Extract(ExtractArgs),
+    /// Export resource addresses, sprites, and bundle dependencies from meta.pkg.
+    Catalog(CatalogArgs),
     /// Generate Panda.Table.dll from the game's IL2CPP files.
     Il2cpp(Il2cppArgs),
+}
+
+#[derive(clap::Args, Debug)]
+struct CatalogArgs {
+    /// Path to the game's meta.pkg file.
+    #[arg(long, short = 'p')]
+    pkg: Utf8PathBuf,
+    /// Directory in which to write Catalog/*.ndjson.
+    #[arg(long, short = 'o', default_value = "extracted")]
+    output: Utf8PathBuf,
 }
 
 #[derive(clap::Args, Debug)]
@@ -45,6 +58,7 @@ fn main() {
 
     let result = match Args::parse().command {
         Command::Extract(args) => extract::run(args),
+        Command::Catalog(args) => catalog::extract(&args.pkg, &args.output),
         Command::Il2cpp(args) => il2cpp::write_dummy_dll(&args.pkg, &args.output),
     };
     if let Err(error) = result {
