@@ -8,8 +8,9 @@ use serde_json::{Value, json};
 
 const CATALOG: &str = "\u{feff}AddressCount:1 curpos:4\n\
     address:ui/버프 ->>>> hash:40 ->>>> bundleHash:10\n\
-    Special Address Count:3 curpos:12\n\
+    Special Address Count:4 curpos:12\n\
     Special address:ui/버프 ->>>> ->>>> bundleHash:40\n\
+    Special address:ui/alternate ->>>> ->>>> bundleHash:40\n\
     Special address:ui/alternate ->>>> ->>>> bundleHash:40\n\
     Special address:ui/unresolved ->>>> ->>>> bundleHash:99\n\
     DepsDictCount:2 curpos:30\n\

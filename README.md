@@ -53,7 +53,8 @@ per line under `Catalog/`. The output directory defaults to `extracted`.
 | `bundles.ndjson`   | `bundle_key`, `dependencies` (array of referenced bundle keys) |
 
 Special addresses are exported as aliases when their address hash resolves to
-a bundle. An alias that repeats a standard address is emitted once.
+a bundle. Identical alias rows are emitted once, including aliases that repeat
+a standard address.
 
 ## DLL generation
 

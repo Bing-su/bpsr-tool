@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{BufWriter, ErrorKind, Write},
     path::Path,
@@ -15,26 +15,79 @@ use crate::pkg::{Package, key_for_name};
 const SOURCE: &str = "catalog.db.text";
 const FILES: [&str; 3] = ["addresses.ndjson", "bundles.ndjson", "sprites.ndjson"];
 
+#[derive(Clone, Copy)]
+pub(crate) struct Address<'a> {
+    pub name: &'a str,
+    pub hash: u32,
+    pub bundle: u32,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Sprite<'a> {
+    pub hash: u32,
+    pub name: &'a str,
+    pub atlas: u32,
+}
+
+pub(crate) struct Catalog<'a> {
+    pub addresses: Vec<Address<'a>>,
+    pub bundles: Vec<(u32, Vec<u32>)>,
+    pub sprites: Vec<Sprite<'a>>,
+}
+
+impl<'a> Catalog<'a> {
+    pub fn parse(data: &'a [u8]) -> Result<Self> {
+        let text = std::str::from_utf8(data).context("catalog.db.text is not UTF-8")?;
+        let mut lines = text.trim_start_matches('\u{feff}').lines().map(str::trim);
+        Ok(Self {
+            addresses: read_addresses(&mut lines)?,
+            bundles: read_bundles(&mut lines)?,
+            sprites: read_sprites(&mut lines)?,
+        })
+    }
+}
+
+pub(crate) fn read(package: &Package, pkg: &Utf8Path) -> Result<Vec<u8>> {
+    package
+        .read_by_key(key_for_name(SOURCE))?
+        .with_context(|| format!("{SOURCE} is missing from {pkg}"))
+}
+
 pub(crate) fn extract(pkg: &Utf8Path, output: &Utf8Path) -> Result<()> {
     let package = Package::open(pkg).with_context(|| format!("failed to open {pkg}"))?;
-    let data = package
-        .read_by_key(key_for_name(SOURCE))?
-        .with_context(|| format!("{SOURCE} is missing from {pkg}"))?;
-    let text = std::str::from_utf8(&data).context("catalog.db.text is not UTF-8")?;
+    let data = read(&package, pkg)?;
+    let catalog = Catalog::parse(&data)?;
 
     fs::create_dir_all(output)?;
     let pending = tempfile::tempdir_in(output)?;
     let next = pending.path().join("next");
     fs::create_dir(&next)?;
-    let mut lines = text.trim_start_matches('\u{feff}').lines().map(str::trim);
     write_file(&next.join(FILES[0]), |writer| {
-        write_addresses(&mut lines, writer)
+        for Address { name, hash, bundle } in catalog.addresses {
+            write_row(
+                writer,
+                json!({"address": name, "address_hash": hash, "bundle_key": bundle}),
+            )?;
+        }
+        Ok(())
     })?;
     write_file(&next.join(FILES[1]), |writer| {
-        write_bundles(&mut lines, writer)
+        for (bundle, dependencies) in catalog.bundles {
+            write_row(
+                writer,
+                json!({"bundle_key": bundle, "dependencies": dependencies}),
+            )?;
+        }
+        Ok(())
     })?;
     write_file(&next.join(FILES[2]), |writer| {
-        write_sprites(&mut lines, writer)
+        for Sprite { name, hash, atlas } in catalog.sprites {
+            write_row(
+                writer,
+                json!({"sprite_hash": hash, "sprite_name": name, "atlas_address_hash": atlas}),
+            )?;
+        }
+        Ok(())
     })?;
 
     publish(output, pending, &next)
@@ -113,11 +166,9 @@ fn publish(output: &Utf8Path, pending: TempDir, next: &Path) -> Result<()> {
     Ok(())
 }
 
-fn write_addresses<'a>(
-    lines: &mut impl Iterator<Item = &'a str>,
-    out: &mut impl Write,
-) -> Result<()> {
-    let mut addresses = HashMap::new();
+fn read_addresses<'a>(lines: &mut impl Iterator<Item = &'a str>) -> Result<Vec<Address<'a>>> {
+    let mut addresses = Vec::new();
+    let mut by_hash = HashMap::new();
     for _ in 0..count(lines, "AddressCount:")? {
         let line = read_value(lines, "address:")?;
         let (address, ids) = line
@@ -128,43 +179,43 @@ fn write_addresses<'a>(
             .context("missing bundle key")?;
         let hash = hash.parse::<u32>()?;
         let key = key.parse::<u32>()?;
-        addresses.insert(hash, (address, key));
-        write_row(
-            out,
-            json!({
-                "address": address,
-                "address_hash": hash,
-                "bundle_key": key,
-            }),
-        )?;
+        let entry = Address {
+            name: address,
+            hash,
+            bundle: key,
+        };
+        by_hash.insert(hash, entry);
+        addresses.push(entry);
     }
-    for _ in 0..count(lines, "Special Address Count:")? {
+    let alias_count = count(lines, "Special Address Count:")?;
+    if alias_count == 0 {
+        return Ok(addresses);
+    }
+    let mut seen: HashSet<_> = addresses
+        .iter()
+        .map(|entry| (entry.name, entry.hash, entry.bundle))
+        .collect();
+    for _ in 0..alias_count {
         let line = read_value(lines, "Special address:")?;
         // The dump labels the override address hash as a bundle hash.
         let (address, hash) = line
             .rsplit_once(" ->>>> ->>>> bundleHash:")
             .context("missing special address hash")?;
         let hash = hash.parse::<u32>()?;
-        if let Some(&(registered_address, key)) = addresses.get(&hash)
-            && registered_address != address
+        if let Some(entry) = by_hash.get(&hash)
+            && seen.insert((address, hash, entry.bundle))
         {
-            write_row(
-                out,
-                json!({
-                    "address": address,
-                    "address_hash": hash,
-                    "bundle_key": key,
-                }),
-            )?;
+            addresses.push(Address {
+                name: address,
+                ..*entry
+            });
         }
     }
-    Ok(())
+    Ok(addresses)
 }
 
-fn write_bundles<'a>(
-    lines: &mut impl Iterator<Item = &'a str>,
-    out: &mut impl Write,
-) -> Result<()> {
+fn read_bundles<'a>(lines: &mut impl Iterator<Item = &'a str>) -> Result<Vec<(u32, Vec<u32>)>> {
+    let mut bundles = Vec::new();
     for _ in 0..count(lines, "DepsDictCount:")? {
         let key = read_value(lines, "bundleHash:")?.parse::<u32>()?;
         // The text count is one greater than the number of dependency records.
@@ -174,22 +225,17 @@ fn write_bundles<'a>(
         let dependencies: Vec<u32> = (0..dependencies)
             .map(|_| Ok(read_value(lines, "-------> bundleHash:")?.parse()?))
             .collect::<Result<_>>()?;
-        write_row(
-            out,
-            json!({"bundle_key": key, "dependencies": dependencies}),
-        )?;
+        bundles.push((key, dependencies));
     }
     // These names belong to a separate catalog section between dependencies and sprites.
     for _ in 0..count(lines, "Addition Bundle Count:")? {
         lines.next().context("truncated additional bundle names")?;
     }
-    Ok(())
+    Ok(bundles)
 }
 
-fn write_sprites<'a>(
-    lines: &mut impl Iterator<Item = &'a str>,
-    out: &mut impl Write,
-) -> Result<()> {
+fn read_sprites<'a>(lines: &mut impl Iterator<Item = &'a str>) -> Result<Vec<Sprite<'a>>> {
+    let mut sprites = Vec::new();
     for _ in 0..count(lines, "SpriteCount:")? {
         let line = read_value(lines, "spriteAddress:")?;
         let (hash, sprite) = line
@@ -198,16 +244,13 @@ fn write_sprites<'a>(
         let (name, atlas) = sprite
             .rsplit_once("--->atlasAddress:")
             .context("missing atlas address hash")?;
-        write_row(
-            out,
-            json!({
-                "sprite_hash": hash.parse::<u32>()?,
-                "sprite_name": name,
-                "atlas_address_hash": atlas.parse::<u32>()?,
-            }),
-        )?;
+        sprites.push(Sprite {
+            name,
+            hash: hash.parse()?,
+            atlas: atlas.parse()?,
+        });
     }
-    Ok(())
+    Ok(sprites)
 }
 
 fn count<'a>(lines: &mut impl Iterator<Item = &'a str>, prefix: &str) -> Result<usize> {
@@ -232,7 +275,7 @@ fn write_file(path: &Path, write: impl FnOnce(&mut BufWriter<File>) -> Result<()
     Ok(())
 }
 
-fn write_row(out: &mut impl Write, row: Value) -> Result<()> {
+pub(crate) fn write_row(out: &mut impl Write, row: Value) -> Result<()> {
     serde_json::to_writer(&mut *out, &row)?;
     out.write_all(b"\n")?;
     Ok(())
