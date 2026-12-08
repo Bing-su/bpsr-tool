@@ -8,6 +8,7 @@ It can:
 - dump protobuf descriptors
 - extract Lua, UnityFS, and unknown assets from PKG containers
 - export resource addresses, sprites, and bundle dependencies as NDJSON
+- extract Unity textures, sprites, and TextAssets by catalog address
 
 ## Usage
 
@@ -55,6 +56,32 @@ per line under `Catalog/`. The output directory defaults to `extracted`.
 Special addresses are exported as aliases when their address hash resolves to
 a bundle. Identical alias rows are emitted once, including aliases that repeat
 a standard address.
+
+### Unity assets
+
+Standard builds include the `assets` subcommand. Build with
+`cargo build --locked --release --no-default-features` to omit Unity support.
+
+```bash
+bpsr-tool assets --pkg <meta.pkg> [--output <directory>] [--image-format png|webp]
+bpsr-tool assets --pkg <meta.pkg> --image-format webp --address item_icons_curreny04 --address ui/atlas/debuff/debuff_icon_12
+```
+
+By default, the command exports cataloged Texture2D, Sprite, and TextAsset
+objects, skipping unsupported objects and empty textures. Repeat `--address`
+to select specific assets. The output directory defaults to `extracted`.
+
+Images are written to `Images/<address>.<extension>`. PNG is the default, and
+WebP is lossless. Both preserve alpha. Sprites whose address cannot be
+reconstructed use `Images/by-sprite-hash/<hash>.<extension>`. TextAssets are
+written as their original payload bytes under `TextAssets/<address>`.
+
+`Assets.ndjson` lists written files and failed requests. Selective exports
+record the requested address, including for sprites written by hash. An unknown
+address has null catalog identifiers. The command
+saves the results it could extract and exits with an error if any requests
+failed. If the manifest cannot be saved, the command rolls back the file
+changes from that run.
 
 ## DLL generation
 

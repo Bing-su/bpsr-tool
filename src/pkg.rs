@@ -17,6 +17,11 @@ enum Entry {
     Patch(Utf8PathBuf),
 }
 
+pub(crate) struct EntryLocation {
+    pub path: Utf8PathBuf,
+    pub range: Option<(u32, u32)>,
+}
+
 pub(crate) struct Package {
     root: Utf8PathBuf,
     entries: BTreeMap<u32, Entry>,
@@ -57,6 +62,11 @@ impl Package {
             .transpose()
     }
 
+    #[cfg(feature = "unity")]
+    pub fn locate(&self, key: u32) -> Option<EntryLocation> {
+        self.entries.get(&key).map(|entry| self.location(entry))
+    }
+
     pub fn try_for_each_entry(
         &self,
         process: impl Fn(u32, Vec<u8>) -> Result<()> + Sync,
@@ -67,16 +77,27 @@ impl Package {
     }
 
     fn read(&self, key: u32, entry: &Entry) -> Result<Vec<u8>> {
+        let EntryLocation { path, range } = self.location(entry);
+        match range {
+            None => fs::read(&path).with_context(|| format!("failed to read {path}")),
+            Some((offset, length)) => read_container(&path, key, offset, length),
+        }
+    }
+
+    fn location(&self, entry: &Entry) -> EntryLocation {
         match entry {
-            Entry::Patch(path) => fs::read(path).with_context(|| format!("failed to read {path}")),
+            Entry::Patch(path) => EntryLocation {
+                path: path.clone(),
+                range: None,
+            },
             &Entry::Container {
                 index,
                 offset,
                 length,
-            } => {
-                let path = self.root.join(format!("m{index}.pkg"));
-                read_container(&path, key, offset, length)
-            }
+            } => EntryLocation {
+                path: self.root.join(format!("m{index}.pkg")),
+                range: Some((offset, length)),
+            },
         }
     }
 }

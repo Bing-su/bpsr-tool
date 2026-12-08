@@ -1,3 +1,5 @@
+#[cfg(feature = "unity")]
+mod assets;
 mod catalog;
 mod extract;
 mod il2cpp;
@@ -24,6 +26,9 @@ enum Command {
     Extract(ExtractArgs),
     /// Export resource addresses, sprites, and bundle dependencies from meta.pkg.
     Catalog(CatalogArgs),
+    /// Extract Unity images and TextAssets listed in the resource catalog.
+    #[cfg(feature = "unity")]
+    Assets(assets::AssetsArgs),
     /// Generate Panda.Table.dll from the game's IL2CPP files.
     Il2cpp(Il2cppArgs),
 }
@@ -59,6 +64,8 @@ fn main() {
     let result = match Args::parse().command {
         Command::Extract(args) => extract::run(args),
         Command::Catalog(args) => catalog::extract(&args.pkg, &args.output),
+        #[cfg(feature = "unity")]
+        Command::Assets(args) => assets::extract(args),
         Command::Il2cpp(args) => il2cpp::write_dummy_dll(&args.pkg, &args.output),
     };
     if let Err(error) = result {

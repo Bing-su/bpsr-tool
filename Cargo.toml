@@ -6,6 +6,10 @@ description = "Blue Protocol: Star Resonance data extractor"
 repository = "https://github.com/Bing-su/bpsr-tool"
 license = "GPL-3.0-or-later"
 
+[features]
+default = ["unity"]
+unity = ["dep:unity-rs-core"]
+
 [dependencies]
 anyhow = "1"
 camino = "1"
@@ -20,6 +24,7 @@ serde_json = "1"
 tempfile = "3"
 tracing = "0.1"
 tracing-subscriber = "0.3"
+unity-rs-core = { version = "0.6", optional = true }
 
 [dev-dependencies]
 rstest = "0.29"
